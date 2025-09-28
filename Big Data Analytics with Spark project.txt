@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""
+Debugged: Big-Data-Style Retail Sales Analysis (pure Python, no external modules)
+
+Changes:
+ - Added optional seed for deterministic data generation
+ - Made error-handling explicit (optional debug prints commented)
+ - Explicit returns and None checks
+ - Small readability/robustness tweaks
+"""
+import csv
+import math
+import os
+import random
+from collections import defaultdict
+from datetime import datetime, timedelta
+
+# -----------------------
+# 1) Synthetic data generator
+# -----------------------
+def generate_synthetic_sales_csv(path: str, n_rows: int = 100000, start_date='2020-01-01', seed: int | None = None):
+    if seed is not None:
+        random.seed(seed)
+    start = datetime.strptime(start_date, '%Y-%m-%d')
+    stores = 20
+    products = 200
+
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    with open(path, 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['date', 'store_id', 'product_id', 'price', 'units_sold'])
+        for i in range(int(n_rows)):
+            d = start + timedelta(days=random.randint(0, 730))  # 2-year window
+            store = random.randint(1, stores)
+            product = random.randint(1, products)
+            base_price = round(5 + (product % 50) * 0.5 + random.random() * 2, 2)
+            weekday = d.weekday()
+            season_factor = 1.0 + 0.2 * math.sin(2 * math.pi * (d.timetuple().tm_yday) / 365.0)
+            weekday_factor = 1.0 if weekday < 5 else 1.2
+            units = max(0, int(random.gauss(10 * season_factor * weekday_factor, 5)))
+            writer.writerow([d.strftime('%Y-%m-%d'), store, product, base_price, units])
+    print(f"Generated {n_rows} rows to {path}")
+
+
+# -----------------------
+# 2) CSV loader and cleaning
+# -----------------------
+def load_sales_csv(path: str, debug: bool = False):
+    rows = []
+    with open(path, 'r') as f:
+        reader = csv.DictReader(f)
+        for idx, r in enumerate(reader, start=1):
+            try:
+                date = datetime.strptime(r['date'], '%Y-%m-%d').date()
+                store = int(r['store_id'])
+                prod = int(r['product_id'])
+                price = float(r['price'])
+                units = int(r['units_sold'])
+                rows.append((date, store, prod, price, units))
+            except Exception as e:
+                if debug:
+                    print(f"Skipping row {idx} due to parse error: {e} -- row: {r}")
+                continue
+    return rows  # list of tuples
+
+
+# -----------------------
+# 3) Weekly aggregation
+# -----------------------
+def week_start(date_obj):
+    # return Monday as week start
+    return date_obj - timedelta(days=date_obj.weekday())
+
+
+def aggregate_weekly(rows):
+    """
+    rows: list of (date, store, prod, price, units)
+    returns list of dicts with weekly aggregates
+    """
+    agg = defaultdict(lambda: {'units_week': 0, 'price_sum': 0.0, 'count': 0})
+    for date, store, prod, price, units in rows:
+        ws = week_start(date)
+        key = (ws.isoformat(), store, prod)
+        agg[key]['units_week'] += units
+        agg[key]['price_sum'] += price
+        agg[key]['count'] += 1
+
+    out = []
+    for (ws, store, prod), v in agg.items():
+        avg_price = v['price_sum'] / v['count'] if v['count'] > 0 else 0.0
+        # ws is ISO string like '2020-01-06'
+        dt = datetime.strptime(ws, '%Y-%m-%d').date()
+        out.append({
+            'week_start': dt,
+            'store_id': store,
+            'product_id': prod,
+            'units_week': v['units_week'],
+            'avg_price': avg_price,
+            'observations': v['count'],
+            'week_of_year': dt.isocalendar()[1],
+            'year': dt.year
+        })
+
+    # sort by store, product, then time
+    out.sort(key=lambda r: (r['store_id'], r['product_id'], r['year'], r['week_of_year']))
+    return out
+
+
+# -----------------------
+# 4) Add lag features (last 4 weeks) and rolling mean
+# -----------------------
+def add_lag_features(weekly_rows, lag_weeks=4):
+    grouped = defaultdict(list)
+    for r in weekly_rows:
+        key = (r['store_id'], r['product_id'])
+        grouped[key].append(r)
+
+    enriched = []
+    for key, seq in grouped.items():
+        seq.sort(key=lambda x: (x['year'], x['week_of_year']))
+        past = []
+        for r in seq:
+            # build lags: lag1 is previous week's units
+            lags = [past[-i] if i <= len(past) else 0 for i in range(1, lag_weeks + 1)]
+            lags = [int(x) for x in lags]
+            r2 = r.copy()
+            for i, val in enumerate(lags, start=1):
+                r2[f'lag_units_{i}'] = val
+            r2['rolling_mean_4'] = sum(lags) / lag_weeks if lag_weeks > 0 else 0.0
+            enriched.append(r2)
+            past.append(r['units_week'])
+    return enriched
+
+
+# -----------------------
+# 5) Feature builder
+# -----------------------
+def build_feature_vectors(rows, feature_names, label_name='units_week', debug: bool = False):
+    X = []
+    y = []
+    for idx, r in enumerate(rows, start=1):
+        try:
+            vec = [float(r.get(f, 0.0)) for f in feature_names]
+            X.append(vec)
+            y.append(float(r[label_name]))
+        except Exception as e:
+            if debug:
+                print(f"Skipping row {idx} while building features: {e} -- row keys: {list(r.keys())}")
+            continue
+    return X, y
+
+
+# -----------------------
+# 6) Simple metrics & linear regression (GD)
+# -----------------------
+def mean(xs):
+    return sum(xs) / len(xs) if xs else 0.0
+
+
+def rmse(y_true, y_pred):
+    n = len(y_true)
+    if n == 0:
+        return float('nan')
+    s = sum((yt - yp) ** 2 for yt, yp in zip(y_true, y_pred))
+    return math.sqrt(s / n)
+
+
+def r2_score(y_true, y_pred):
+    if not y_true:
+        return 0.0
+    m = mean(y_true)
+    ss_tot = sum((yt - m) ** 2 for yt in y_true)
+    ss_res = sum((yt - yp) ** 2 for yt, yp in zip(y_true, y_pred))
+    return 1 - ss_res / ss_tot if ss_tot != 0 else 0.0
+
+
+def train_linear_regression_gd(X, y, lr=0.0005, epochs=500, verbose: bool = False):
+    n = len(X)
+    if n == 0:
+        return None
+    m = len(X[0])
+    # initialize weights small random to help symmetry-breaking
+    w = [0.0] + [random.uniform(-0.01, 0.01) for _ in range(m)]
+    for epoch in range(epochs):
+        preds = []
+        for xi in X:
+            pred = w[0] + sum(w[j + 1] * xi[j] for j in range(m))
+            preds.append(pred)
+        grad = [0.0] * (m + 1)
+        for i in range(n):
+            err = preds[i] - y[i]
+            grad[0] += (2.0 / n) * err
+            for j in range(m):
+                grad[j + 1] += (2.0 / n) * err * X[i][j]
+        for j in range(m + 1):
+            w[j] -= lr * grad[j]
+        if verbose and (epoch % 200 == 0):
+            cur_rmse = rmse(y, preds)
+            print(f"Epoch {epoch} lr={lr:.6f} RMSE(train)={cur_rmse:.4f}")
+        if epoch % 100 == 0 and epoch > 0:
+            lr *= 0.98
+    return w
+
+
+def predict_linear(X, w):
+    if w is None:
+        return [0.0 for _ in X]
+    m = len(w) - 1
+    preds = []
+    for xi in X:
+        preds.append(w[0] + sum(w[j + 1] * xi[j] for j in range(m)))
+    return preds
+
+
+# -----------------------
+# 7) Train/eval pipeline
+# -----------------------
+def train_and_evaluate_pipeline(enriched_rows, verbose: bool = False):
+    feature_names = ['avg_price', 'observations', 'week_of_year', 'year',
+                     'lag_units_1', 'lag_units_2', 'lag_units_3', 'lag_units_4', 'rolling_mean_4']
+    X, y = build_feature_vectors(enriched_rows, feature_names)
+    n = len(X)
+    if n == 0:
+        print("No data to train on.")
+        return None
+
+    split = int(0.8 * n)
+    X_train, X_test = X[:split], X[split:]
+    y_train, y_test = y[:split], y[split:]
+
+    # compute means/stds from train, with safe fallback
+    means = [mean([x[j] for x in X_train]) for j in range(len(X_train[0]))]
+    stds = []
+    for j in range(len(X_train[0])):
+        s = math.sqrt(mean([(x[j] - means[j]) ** 2 for x in X_train]))
+        stds.append(s if s > 1e-8 else 1.0)
+
+    def scale_dataset(Xset):
+        return [[(x[j] - means[j]) / stds[j] for j in range(len(means))] for x in Xset]
+
+    X_train_s = scale_dataset(X_train)
+    X_test_s = scale_dataset(X_test)
+
+    w = train_linear_regression_gd(X_train_s, y_train, lr=0.01, epochs=1000, verbose=verbose)
+    preds = predict_linear(X_test_s, w)
+    preds_clamped = [max(0.0, p) for p in preds]
+
+    metrics = {
+        'weights': w,
+        'rmse': rmse(y_test, preds_clamped),
+        'r2': r2_score(y_test, preds_clamped)
+    }
+
+    if verbose:
+        print("Evaluation metrics:")
+        print(" RMSE:", round(metrics['rmse'], 4))
+        print(" R2  :", round(metrics['r2'], 4))
+
+    return metrics
+
+
+# -----------------------
+# 8) CLI
+# -----------------------
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Retail demand forecasting (pure Python)')
+    parser.add_argument('--generate-data', type=int, default=0, help='Generate N rows of synthetic data')
+    parser.add_argument('--input-csv', type=str, default='sales_data.csv', help='Path to CSV')
+    parser.add_argument('--start-date', type=str, default='2020-01-01')
+    parser.add_argument('--seed', type=int, default=None, help='Optional seed for deterministic data gen')
+    parser.add_argument('--verbose', action='store_true', help='Verbose output during training')
+    args = parser.parse_args()
+
+    if args.generate_data and args.generate_data > 0:
+        generate_synthetic_sales_csv(args.input_csv, n_rows=args.generate_data, start_date=args.start_date, seed=args.seed)
+
+    print("Loading data...")
+    rows = load_sales_csv(args.input_csv)
+    print(f"Loaded {len(rows)} raw rows.")
+
+    print("Aggregating to weekly level...")
+    weekly = aggregate_weekly(rows)
+    print(f"Weekly groups: {len(weekly)}")
+
+    print("Adding lag features...")
+    enriched = add_lag_features(weekly, lag_weeks=4)
+    print(f"Enriched rows with lags: {len(enriched)}")
+
+    print("Training and evaluating model...")
+    results = train_and_evaluate_pipeline(enriched, verbose=args.verbose)
+
+    print("Done.")
+    if results is not None:
+        print("Sample model weights (first 6):", (results['weights'][:6] if results['weights'] else None))
+        print("RMSE:", round(results['rmse'], 4), "R2:", round(results['r2'], 4))
+    else:
+        print("No model trained (insufficient data).")
+
+
+if __name__ == '__main__':
+    main()
